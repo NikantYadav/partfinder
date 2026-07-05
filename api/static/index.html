@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>PartFinder</title>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    max-width: 720px;
+    margin: 40px auto;
+    padding: 0 16px;
+    background: #fafafa;
+    color: #1a1a1a;
+  }
+  @media (prefers-color-scheme: dark) {
+    body { background: #14161a; color: #e8e8e8; }
+    .card { background: #1e2126 !important; border-color: #333 !important; }
+    input { background: #22252b !important; border-color: #3a3d44 !important; color: #eee !important; }
+    a { color: #7ab8ff !important; }
+    table td, table th { border-color: #333 !important; }
+  }
+  h1 { font-size: 1.4rem; margin-bottom: 4px; }
+  .sub { color: #888; margin-bottom: 24px; font-size: 0.9rem; }
+  form { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 24px; }
+  input {
+    padding: 10px 12px;
+    border: 1px solid #ccc;
+    border-radius: 6px;
+    font-size: 0.95rem;
+  }
+  input#part { flex: 2; min-width: 200px; }
+  input#brand { flex: 1; min-width: 120px; }
+  button {
+    padding: 10px 18px;
+    border: none;
+    border-radius: 6px;
+    background: #2563eb;
+    color: white;
+    font-size: 0.95rem;
+    cursor: pointer;
+  }
+  button:disabled { opacity: 0.6; cursor: default; }
+  .card {
+    border: 1px solid #ddd;
+    border-radius: 10px;
+    padding: 18px 20px;
+    background: white;
+    margin-bottom: 16px;
+  }
+  .stage {
+    display: inline-block;
+    font-size: 0.75rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    padding: 2px 8px;
+    border-radius: 999px;
+    margin-bottom: 10px;
+  }
+  .stage-api, .stage-enriched { background: #dcfce7; color: #166534; }
+  .stage-located_only { background: #fef9c3; color: #854d0e; }
+  .stage-unlocated { background: #fee2e2; color: #991b1b; }
+  table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+  td, th { text-align: left; padding: 5px 8px; border-bottom: 1px solid #eee; font-size: 0.9rem; vertical-align: top; }
+  th { width: 40%; color: #666; font-weight: 500; }
+  .spinner {
+    width: 20px; height: 20px;
+    border: 3px solid #ccc;
+    border-top-color: #2563eb;
+    border-radius: 50%;
+    animation: spin 0.7s linear infinite;
+    display: inline-block;
+    vertical-align: middle;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  details { margin-top: 10px; }
+  summary { cursor: pointer; color: #666; font-size: 0.85rem; }
+  pre { white-space: pre-wrap; word-break: break-all; font-size: 0.8rem; background: #f4f4f4; padding: 10px; border-radius: 6px; }
+  @media (prefers-color-scheme: dark) { pre { background: #22252b; } }
+  .err { color: #b91c1c; }
+</style>
+</head>
+<body>
+
+<h1>PartFinder</h1>
+<div class="sub">Look up a part number across DigiKey, Mouser, and the open web.</div>
+
+<form id="lookup-form">
+  <input id="part" type="text" placeholder="Part number or particulars (e.g. 2N5551)" required />
+  <input id="brand" type="text" placeholder="Brand (optional)" />
+  <button type="submit" id="submit-btn">Look up</button>
+</form>
+
+<div id="status"></div>
+<div id="result"></div>
+
+<script>
+const form = document.getElementById("lookup-form");
+const statusEl = document.getElementById("status");
+const resultEl = document.getElementById("result");
+const submitBtn = document.getElementById("submit-btn");
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+function linkOrText(val) {
+  if (typeof val === "string" && /^https?:\/\//.test(val)) {
+    return `<a href="${esc(val)}" target="_blank" rel="noopener">${esc(val)}</a>`;
+  }
+  return esc(val);
+}
+
+function renderAttributesTable(attrs) {
+  if (!attrs || typeof attrs !== "object" || Object.keys(attrs).length === 0) return "";
+  const rows = Object.entries(attrs)
+    .map(([k, v]) => `<tr><th>${esc(k)}</th><td>${esc(v)}</td></tr>`)
+    .join("");
+  return `<table>${rows}</table>`;
+}
+
+function renderDataFields(data) {
+  if (!data || typeof data !== "object") return "<p>No data.</p>";
+  const fieldOrder = [
+    ["product_name", "Product"],
+    ["brand", "Brand"],
+    ["mpn", "MPN"],
+    ["price", "Price"],
+    ["is_in_stock", "In stock"],
+    ["sku", "SKU"],
+    ["description", "Description"],
+    ["datasheet_url", "Datasheet"],
+  ];
+  let rows = "";
+  for (const [key, label] of fieldOrder) {
+    if (data[key] === undefined) continue;
+    rows += `<tr><th>${label}</th><td>${linkOrText(data[key])}</td></tr>`;
+  }
+  let html = rows ? `<table>${rows}</table>` : "";
+  if (data.attributes) {
+    html += `<div style="margin-top:10px;font-weight:600;font-size:0.85rem;color:#888;">Attributes</div>`;
+    html += renderAttributesTable(data.attributes);
+  }
+  return html || "<p>No structured fields.</p>";
+}
+
+function renderResult(json) {
+  const stage = json.stage || "unknown";
+  let inner = `<span class="stage stage-${esc(stage)}">${esc(stage)}</span>`;
+
+  if (stage === "api") {
+    inner += `<p><strong>Source:</strong> ${esc(json.source)}</p>`;
+    inner += renderDataFields(json.data);
+  } else if (stage === "enriched") {
+    inner += `<p><strong>Source:</strong> ${esc(json.source)}</p>`;
+    if (json.chosen_url) inner += `<p><strong>URL:</strong> ${linkOrText(json.chosen_url)}</p>`;
+    inner += renderDataFields(json.data);
+  } else if (stage === "located_only") {
+    inner += `<p>Found a page but could not extract structured data.</p>`;
+    if (json.chosen_url) inner += `<p><strong>URL:</strong> ${linkOrText(json.chosen_url)}</p>`;
+    if (json.error) inner += `<p class="err">${esc(json.error)}</p>`;
+  } else if (stage === "unlocated") {
+    inner += `<p>Could not locate this part on the web.</p>`;
+    if (json.reason) inner += `<p class="err">Reason: ${esc(json.reason)}</p>`;
+  } else if (json.error) {
+    inner += `<p class="err">${esc(json.error)}</p>`;
+  }
+
+  inner += `<details><summary>Raw JSON</summary><pre>${esc(JSON.stringify(json, null, 2))}</pre></details>`;
+
+  resultEl.innerHTML = `<div class="card">${inner}</div>`;
+}
+
+form.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const part = document.getElementById("part").value.trim();
+  const brand = document.getElementById("brand").value.trim();
+  if (!part) return;
+
+  submitBtn.disabled = true;
+  statusEl.innerHTML = `<div class="spinner"></div> Looking up...`;
+  resultEl.innerHTML = "";
+
+  try {
+    const resp = await fetch("/api/lookup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ part, brand: brand || null }),
+    });
+    const json = await resp.json();
+    statusEl.innerHTML = "";
+    renderResult(json);
+  } catch (err) {
+    statusEl.innerHTML = "";
+    resultEl.innerHTML = `<div class="card"><p class="err">Request failed: ${esc(err.message)}</p></div>`;
+  } finally {
+    submitBtn.disabled = false;
+  }
+});
+</script>
+
+</body>
+</html>

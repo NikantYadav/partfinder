@@ -1,0 +1,14 @@
+# Secrets
+.env
+
+# Pipeline data (caches + generated outputs)
+data/cache/
+data/output/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/

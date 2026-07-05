@@ -1,0 +1,257 @@
+"""PartFinder orchestrator.
+
+Batch mode:
+  python run.py --input ../stock/svb_csv.csv [--part-column NAME] [--limit N]
+               [--skip-step1] [--only-step {1,2,3}] [--no-ai]
+
+Single-part mode:
+  python run.py --part "2N5401L UTC"
+"""
+
+import argparse
+import json
+import sys
+
+import pandas as pd
+
+import config
+from normalize import parse_part
+
+
+def _run_step1(input_csv: str, part_column: str | None, limit: int | None):
+    from step1_apis import main as step1_main
+    print("\n" + "=" * 60)
+    print("  STEP 1 — DigiKey / Mouser API lookup")
+    print("=" * 60)
+    step1_main(input_csv=input_csv, part_column=part_column, limit=limit)
+
+
+def _run_step2(use_ai: bool, limit: int | None):
+    from step2_locate import main as step2_main
+    print("\n" + "=" * 60)
+    print("  STEP 2 — Open-web search (locate)")
+    print("=" * 60)
+    step2_main(use_ai=use_ai, limit=limit)
+
+
+def _run_step3(limit: int | None):
+    from step3_enrich import main as step3_main
+    print("\n" + "=" * 60)
+    print("  STEP 3 — Scrape enrichment")
+    print("=" * 60)
+    step3_main(limit=limit)
+
+
+def _build_final():
+    dfs = []
+    if config.FOUND_CSV.exists():
+        try:
+            dfs.append(pd.read_csv(config.FOUND_CSV, dtype=str))
+        except Exception:
+            pass
+    if config.ENRICHED_CSV.exists():
+        try:
+            dfs.append(pd.read_csv(config.ENRICHED_CSV, dtype=str))
+        except Exception:
+            pass
+
+    if not dfs:
+        print("[run] No found.csv or enriched.csv to merge into final.csv.")
+        return
+
+    final_df = pd.concat(dfs, ignore_index=True, sort=False)
+    final_df = final_df.drop_duplicates(subset=["full_material"], keep="first")
+    final_df.to_csv(config.FINAL_CSV, index=False)
+    print(f"\n[run] final.csv written: {len(final_df)} rows → {config.FINAL_CSV}")
+
+
+def _single_part_mode(part_str: str, use_ai: bool):
+    """Locate and enrich a single part in memory. Does not write to any CSV."""
+    print(f"\n[run] Single-part mode: '{part_str}'\n")
+
+    info = parse_part(part_str)
+    print(f"  MPN   : {info['mpn']}")
+    print(f"  Brand : {info['brand']}")
+    print(f"  Type  : {info['part_type']}\n")
+
+    if info["mpn"] is None:
+        print("[run] No searchable MPN — skipping API and search steps.")
+        return
+
+    mpn = info["mpn"]
+    brand = info["brand"]
+
+    # ── Step 1: try APIs in-memory ────────────────────────────────────────────
+    if config.DIGIKEY_CLIENT_ID and config.DIGIKEY_CLIENT_SECRET and config.DIGIKEY_ACCOUNT_ID:
+        from step1_apis import DigiKeyClient, RateLimiter, DailyQuotaExceeded, _extract_digikey
+        dk_rl = RateLimiter(config.DIGIKEY_REQUESTS_PER_SECOND)
+        dk = DigiKeyClient(
+            config.DIGIKEY_CLIENT_ID, config.DIGIKEY_CLIENT_SECRET,
+            config.DIGIKEY_ACCOUNT_ID, dk_rl,
+        )
+        try:
+            product = dk.get_product_details(mpn)
+            if product:
+                print("[run] Found on DigiKey:")
+                print(json.dumps(_extract_digikey(product), indent=2, default=str))
+                return
+        except Exception as exc:
+            print(f"[run] DigiKey lookup failed: {exc}")
+
+    if config.MOUSER_API_KEY:
+        from step1_apis import MouserClient, RateLimiter, _extract_mouser
+        ms_rl = RateLimiter(config.MOUSER_REQUESTS_PER_SECOND)
+        ms = MouserClient(config.MOUSER_API_KEY, ms_rl)
+        try:
+            product = ms.get_product(mpn)
+            if product:
+                print("[run] Found on Mouser:")
+                print(json.dumps(_extract_mouser(product), indent=2, default=str))
+                return
+        except Exception as exc:
+            print(f"[run] Mouser lookup failed: {exc}")
+
+    # ── Step 2: open-web search ───────────────────────────────────────────────
+    if not config.BRIGHTDATA_API_KEY:
+        print("[run] Not found on APIs. Set BRIGHTDATA_API_KEY to enable web search.")
+        return
+
+    from search_client import search, extract_domain, SearchQuotaExceeded
+    from step2_locate import _score_result, _ai_tiebreak, ACCEPT_THRESHOLD, CLEAR_MARGIN
+
+    query = f"{mpn} {brand}" if brand != "UNKNOWN" else mpn
+    print(f"[run] Not found on APIs. Searching: '{query}'")
+
+    try:
+        results = search(query, num=10)
+    except SearchQuotaExceeded as exc:
+        print(f"[run] Search quota exceeded: {exc}")
+        return
+    except Exception as exc:
+        print(f"[run] Search error: {exc}")
+        return
+
+    if not results:
+        print("[run] No search results found.")
+        return
+
+    scored = sorted([_score_result(r, mpn) for r in results], key=lambda x: -x.score)
+    top = scored[0]
+    second = scored[1] if len(scored) > 1 else None
+
+    chosen = None
+    method = None
+
+    clear_winner = second is None or (top.score - second.score) >= CLEAR_MARGIN
+    if top.score >= ACCEPT_THRESHOLD and clear_winner:
+        chosen = top
+        method = "deterministic"
+    else:
+        ai_threshold = ACCEPT_THRESHOLD - 2
+        candidates = [s for s in scored if s.score >= ai_threshold]
+        if len(candidates) >= 2 and use_ai and config.USE_AI_FALLBACK:
+            ai_choice = _ai_tiebreak(candidates[:5], mpn, brand, use_ai)
+            if ai_choice:
+                chosen = ai_choice
+                method = "ai"
+
+    if chosen is None:
+        print("[run] Could not locate a confident match. Top candidates:")
+        for s in scored[:3]:
+            print(f"  score={s.score:3d}  {s.url}")
+        return
+
+    domain = extract_domain(chosen.url)
+    print(f"\n[run] Located via {method}: {chosen.url}")
+    print(f"  Domain: {domain}  Score: {chosen.score}")
+
+    # ── Step 3: scrape if scraper exists ─────────────────────────────────────
+    from scrapers import get_scraper
+    scraper = get_scraper(domain)
+
+    if scraper is None:
+        print(f"\n[run] No scraper for '{domain}' yet.")
+        print(f"  Write scrapers/{domain.replace('.','_')}.py and register it in scrapers/__init__.py")
+        print(f"  Product URL: {chosen.url}")
+        return
+
+    try:
+        data = scraper.fetch_product(chosen.url)
+        print(f"\n[run] Enriched from {domain}:")
+        print(json.dumps(data, indent=2, default=str))
+    except Exception as exc:
+        print(f"[run] Scraper error for {chosen.url}: {exc}")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="PartFinder — locate and enrich electronic component data.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  python run.py --input ../stock/svb_csv.csv\n"
+            "  python run.py --input ../stock/svb_csv.csv --only-step 1\n"
+            "  python run.py --part '2N5401L UTC'\n"
+        ),
+    )
+
+    # Modes.
+    parser.add_argument("--part", default=None, help="Single-part lookup mode.")
+    parser.add_argument("--input", default=None, help="Stock CSV path (batch mode).")
+    parser.add_argument("--part-column", default=None, help="Part-number column name.")
+
+    # Step control.
+    parser.add_argument("--only-step", type=int, choices=[1, 2, 3], default=None,
+                        help="Run only this step (1, 2, or 3).")
+    parser.add_argument("--skip-step1", action="store_true", help="Skip Step 1 (APIs).")
+    parser.add_argument("--no-ai", action="store_true", help="Disable Gemini AI tiebreak.")
+    parser.add_argument("--limit", type=int, default=None, help="Process at most N rows per step.")
+
+    args = parser.parse_args()
+
+    # ── Single-part mode ──────────────────────────────────────────────────────
+    if args.part:
+        _single_part_mode(args.part, use_ai=not args.no_ai)
+        return
+
+    # ── Batch mode ────────────────────────────────────────────────────────────
+    if not args.input:
+        parser.print_help()
+        sys.exit(1)
+
+    use_ai = not args.no_ai
+    only = args.only_step
+
+    try:
+        if only == 1 or (only is None and not args.skip_step1):
+            _run_step1(args.input, args.part_column, args.limit)
+            if only:
+                return
+
+        if only == 2 or only is None:
+            _run_step2(use_ai, args.limit)
+            if only:
+                return
+
+        if only == 3 or only is None:
+            _run_step3(args.limit)
+            if only:
+                return
+
+        _build_final()
+    except KeyboardInterrupt:
+        # A step caught Ctrl+C, saved its checkpoint, and re-raised. Stop the
+        # whole pipeline; do NOT build final.csv from partial data. Re-running
+        # the same command resumes from where each step left off.
+        print("\n[run] Pipeline interrupted. Partial progress is saved per step. "
+              "Re-run the same command to resume.")
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        # Single-part mode (or any path before the batch try-block) — exit quietly.
+        print("\n[run] Interrupted.")
+        sys.exit(130)

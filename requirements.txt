@@ -1,0 +1,10 @@
+requests
+pandas
+python-dotenv
+beautifulsoup4
+lxml
+google-genai
+curl_cffi
+tqdm
+fastapi
+uvicorn
