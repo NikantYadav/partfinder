@@ -16,7 +16,7 @@ CLI: python step2_locate.py [--no-ai] [--limit N]
 """
 
 import argparse
-import re
+import json
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -27,7 +27,10 @@ import pandas as pd
 import config
 import gemini_client
 import search_client
+from logger import get_module_logger
 from search_client import SearchQuotaExceeded, extract_domain
+
+logger = get_module_logger("step2")
 
 
 def _ts() -> str:
@@ -53,13 +56,20 @@ def _ai_pick_best(
     brand: str,
     full_material: str,
     use_ai: bool,
-) -> dict | None:
+) -> tuple[dict | None, str | None]:
     """Ask Gemini to pick the single best result to buy this part from, out of
-    the raw Exa search results (title/url/snippet). Returns None if AI is
-    unavailable/fails/says NONE — the caller treats that as unlocated."""
-    if not use_ai or not config.USE_AI_FALLBACK or not gemini_client.available():
-        return None
+    the raw Exa search results (title/url/snippet).
 
+    Returns (chosen_result_or_None, ai_reason_or_None). chosen is None if AI is
+    unavailable/fails/rejects all candidates — the caller treats that as
+    unlocated. ai_reason carries Gemini's stated reasoning (for either a pick
+    or a rejection) so the caller/API/frontend can surface it; it's None only
+    when the AI call itself failed before producing a reason."""
+    if not use_ai or not config.USE_AI_FALLBACK or not gemini_client.available():
+        logger.info("AI selection skipped (disabled or Gemini unavailable)")
+        return None, None
+
+    logger.info(f"AI selection: asking Gemini to pick best of {len(results)} candidates")
     lines = []
     for i, r in enumerate(results, 1):
         snippet = (r.get("snippet") or "").replace("\n", " ").strip()[:300]
@@ -70,12 +80,15 @@ def _ai_pick_best(
         "and choosing the best one to buy from. Reject pages that do not "
         "specifically describe the TARGET part (e.g. a category/listing page "
         "that only mentions it as one link among many, or a different part). "
-        "Among pages that DO specifically describe the TARGET part, prefer a "
-        "real distributor/marketplace product listing with visible price and "
-        "stock over a datasheet aggregator, forum, or generic catalog page "
-        "with no purchase info. "
-        "Reply with ONLY the number of your chosen candidate (e.g. \"3\"), or "
-        "the word NONE. No URL, no other text."
+        "Treat minor transcription differences (case, I/1/l confusion, missing "
+        "hyphens/spaces, OCR-style digit/letter swaps) as the SAME part if the "
+        "rest of the identifier matches. "
+        "Among pages that DO specifically describe the TARGET part, pick the "
+        "best one to buy from regardless of what kind of marketplace, "
+        "distributor, reseller, or datasheet aggregator it is — a listing "
+        "without visible price/stock is still an acceptable pick if it is "
+        "otherwise the best (or only) match. Do not reject a page just "
+        "because it lacks price or stock info."
     )
     user_prompt = (
         f"TARGET part number: {mpn or 'unknown'}\n"
@@ -83,32 +96,61 @@ def _ai_pick_best(
         f"TARGET full description: {full_material}\n"
         f"Candidate pages:\n"
         + "\n".join(lines)
-        + "\nWhich numbered candidate is the best page to buy this exact part from? "
-        "Reply with the number only, or NONE."
+        + "\nWhich numbered candidate is the best page to buy this exact part from?"
     )
+
+    response_schema = {
+        "type": "object",
+        "properties": {
+            "choice": {
+                "type": "integer",
+                "description": "1-based candidate number to buy from, or 0 if none match.",
+            },
+            "reason": {
+                "type": "string",
+                "description": "Brief (<15 words) explanation of the choice, or of why every candidate was rejected.",
+            },
+        },
+        "required": ["choice", "reason"],
+    }
 
     try:
         # thinking=False: Gemini 2.5 spends its token budget on hidden reasoning
-        # by default and a short numeric answer can get cut to empty before any
-        # visible output is emitted (same failure mode fixed for extraction in
+        # by default and a short answer can get cut to empty before any visible
+        # output is emitted (same failure mode fixed for extraction in
         # scrapers/exa_gemini.py).
-        reply = gemini_client.generate(user_prompt, system=system, max_tokens=64, thinking=False)
+        reply = gemini_client.generate(
+            user_prompt,
+            system=system,
+            max_tokens=200,
+            thinking=False,
+            response_schema=response_schema,
+        )
+        parsed = json.loads(reply)
+        choice = int(parsed["choice"])
+        reason = str(parsed.get("reason") or "(no reason given)")
     except Exception as exc:
-        print(f"[step2][gemini] AI selection failed: {exc}")
-        return None
+        logger.warning(f"AI selection: Gemini call/parse failed: {exc}")
+        return None, None
 
-    reply = reply.strip()
-    if reply.upper() == "NONE":
-        return None
+    if choice == 0:
+        titles = [f"{i}. {r.get('title', '')}" for i, r in enumerate(results, 1)]
+        logger.info(
+            f"AI selection: Gemini rejected all candidates (NONE). Reason: {reason}\n"
+            "Candidates were:\n" + "\n".join(titles)
+        )
+        return None, reason
 
-    match = re.search(r"\d+", reply)
-    if not match:
-        return None
-    idx = int(match.group()) - 1
+    idx = choice - 1
     if 0 <= idx < len(results):
-        return results[idx]
+        logger.info(
+            f"AI selection: Gemini chose candidate {idx + 1} ({results[idx]['url']}). "
+            f"Reason: {reason}"
+        )
+        return results[idx], reason
 
-    return None
+    logger.warning(f"AI selection: Gemini chose out-of-range index {choice}")
+    return None, reason
 
 
 def locate_one(row: dict, use_ai: bool) -> tuple[str, dict]:
@@ -135,23 +177,32 @@ def locate_one(row: dict, use_ai: bool) -> tuple[str, dict]:
         "query": query,
     }
 
+    logger.info(f"Search: querying Exa for '{query}' (num={config.EXA_NUM_RESULTS})")
     try:
         results = search_client.search(query, num=config.EXA_NUM_RESULTS)
     except SearchQuotaExceeded:
         raise
     except Exception as exc:
-        print(f"[{_ts()}] Search error for '{query}': {exc}")
+        logger.warning(f"Search: error for '{query}': {exc}")
         return "unlocated", {**base, "reason": f"search_error: {exc}"}
 
     if not results:
+        logger.info(f"Search: no results for '{query}'")
         return "unlocated", {**base, "reason": "no_search_results"}
 
-    chosen = _ai_pick_best(results, mpn, brand, full_material, use_ai)
+    logger.info(f"Search: got {len(results)} candidate(s) for '{query}'")
+    chosen, ai_reason = _ai_pick_best(results, mpn, brand, full_material, use_ai)
     if not chosen:
-        return "unlocated", {**base, "reason": "ai_no_match"}
+        candidate_titles = [r.get("title", "") for r in results]
+        return "unlocated", {
+            **base,
+            "reason": "ai_no_match",
+            "ai_reason": ai_reason or "(AI call failed)",
+            "candidate_titles": candidate_titles,
+        }
 
     domain = extract_domain(chosen["url"])
-    print(f"[{_ts()}] ai: {full_material} → {domain} (q='{query}')")
+    logger.info(f"Located: '{full_material}' -> {domain} (q='{query}')")
     return "located", {
         "full_material": full_material,
         "mpn": mpn,

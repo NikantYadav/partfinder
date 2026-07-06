@@ -19,7 +19,10 @@ import pandas as pd
 import requests
 
 import config
+from logger import setup_logging, get_module_logger
 from normalize import parse_part
+
+logger = get_module_logger("step1")
 
 
 TOKEN_URL = "https://api.digikey.com/v1/oauth2/token"
@@ -75,7 +78,7 @@ class DigiKeyClient:
         self._rate_limiter = rate_limiter
 
     def get_access_token(self):
-        print("[DigiKey] Fetching token...")
+        logger.debug("Fetching DigiKey access token...")
         resp = requests.post(
             TOKEN_URL,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
@@ -90,7 +93,7 @@ class DigiKeyClient:
         data = resp.json()
         self.access_token = data["access_token"]
         self.token_expiry = time.time() + data.get("expires_in", 600) - 30
-        print("[DigiKey] Token acquired.")
+        logger.debug("DigiKey access token acquired.")
 
     def ensure_token(self):
         if self.access_token is None or time.time() >= self.token_expiry:
@@ -391,7 +394,7 @@ def _process_row(
 def main(input_csv: str, part_column: str | None = None, limit: int | None = None):
     # Credential checks.
     if not config.DIGIKEY_CLIENT_ID and not config.MOUSER_API_KEY:
-        print("[step1] No API credentials found. Set DIGIKEY_CLIENT_ID / MOUSER_API_KEY in partfinder/.env")
+        logger.error("No API credentials found. Set DIGIKEY_CLIENT_ID / MOUSER_API_KEY in partfinder/.env")
         sys.exit(1)
 
     df = pd.read_csv(input_csv, dtype=str)
@@ -402,12 +405,12 @@ def main(input_csv: str, part_column: str | None = None, limit: int | None = Non
     if part_column is None:
         part_column = _detect_column(df.columns.tolist(), PART_COLUMN_CANDIDATES)
     if part_column is None or part_column not in df.columns:
-        print(f"[step1] Could not find part column. Detected columns: {df.columns.tolist()}")
-        print(f"[step1] Use --part-column to specify one of: {PART_COLUMN_CANDIDATES}")
+        logger.error(f"Could not find part column. Detected columns: {df.columns.tolist()}")
+        logger.error(f"Use --part-column to specify one of: {PART_COLUMN_CANDIDATES}")
         sys.exit(1)
 
     qty_column = _detect_column(df.columns.tolist(), QTY_COLUMN_CANDIDATES)
-    print(f"[step1] Part column: '{part_column}', Qty column: '{qty_column or 'none'}'")
+    logger.info(f"Part column: '{part_column}', Qty column: '{qty_column or 'none'}'")
 
     processed = _load_processed()
     pending = [
@@ -415,10 +418,10 @@ def main(input_csv: str, part_column: str | None = None, limit: int | None = Non
         for idx, (_, row) in enumerate(df.iterrows())
         if parse_part(str(row[part_column]))["full_material"] not in processed
     ]
-    print(f"[step1] {len(df)} rows; {len(processed)} already done; {len(pending)} to process.")
+    logger.info(f"{len(df)} rows; {len(processed)} already done; {len(pending)} to process.")
 
     if not pending:
-        print("[step1] Nothing to do.")
+        logger.info("Nothing to do.")
         return
 
     # Build clients only if credentials exist.

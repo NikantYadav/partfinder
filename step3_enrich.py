@@ -19,7 +19,10 @@ import pandas as pd
 
 import config
 from http_client import TokenBucket
+from logger import get_module_logger
 from scrapers import SCRAPERS, get_scraper
+
+logger = get_module_logger("step3")
 
 
 def _ts() -> str:

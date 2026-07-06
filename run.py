@@ -15,7 +15,10 @@ import sys
 import pandas as pd
 
 import config
+from logger import setup_logging, get_module_logger
 from normalize import parse_part
+
+logger = get_module_logger("run")
 
 
 def _run_step1(input_csv: str, part_column: str | None, limit: int | None):
@@ -249,9 +252,9 @@ def main():
 
 
 if __name__ == "__main__":
+    setup_logging("partfinder", level="INFO")
     try:
         main()
     except KeyboardInterrupt:
-        # Single-part mode (or any path before the batch try-block) — exit quietly.
-        print("\n[run] Interrupted.")
+        logger.info("Interrupted.")
         sys.exit(130)

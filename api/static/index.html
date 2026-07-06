@@ -163,6 +163,11 @@ function renderResult(json) {
   } else if (stage === "unlocated") {
     inner += `<p>Could not locate this part on the web.</p>`;
     if (json.reason) inner += `<p class="err">Reason: ${esc(json.reason)}</p>`;
+    if (json.ai_reason) inner += `<p class="err">AI reason: ${esc(json.ai_reason)}</p>`;
+    if (Array.isArray(json.candidate_titles) && json.candidate_titles.length) {
+      inner += `<p style="font-weight:600;font-size:0.85rem;color:#888;margin-top:8px;">Search results considered</p>`;
+      inner += `<ul>${json.candidate_titles.map(t => `<li>${esc(t)}</li>`).join("")}</ul>`;
+    }
   } else if (json.error) {
     inner += `<p class="err">${esc(json.error)}</p>`;
   }

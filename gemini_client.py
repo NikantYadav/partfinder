@@ -21,6 +21,7 @@ def generate(
     system: str | None = None,
     max_tokens: int = 256,
     thinking: bool = True,
+    response_schema: dict | None = None,
 ) -> str:
     """Single-turn generation. Rotates keys on 429/503/quota. Returns text.
     Raises RuntimeError if no keys configured (caller must check available() first).
@@ -29,7 +30,11 @@ def generate(
     models think by default and can spend the entire `max_tokens` budget on
     hidden reasoning, truncating the visible answer (finish_reason=MAX_TOKENS
     with an empty/partial reply). Set thinking=False for structured/JSON
-    extraction where the output must complete within budget."""
+    extraction where the output must complete within budget.
+
+    `response_schema`: pass a JSON schema dict to force Gemini's native JSON
+    mode (response_mime_type=application/json validated against the schema).
+    Returns the raw JSON text; caller is responsible for json.loads()."""
     global _idx
 
     if not _clients:
@@ -47,6 +52,9 @@ def generate(
     )
     if not thinking:
         gen_config_kwargs["thinking_config"] = gtypes.ThinkingConfig(thinking_budget=0)
+    if response_schema is not None:
+        gen_config_kwargs["response_mime_type"] = "application/json"
+        gen_config_kwargs["response_schema"] = response_schema
 
     for attempt in range(max_attempts):
         client = _clients[_idx % len(_clients)]

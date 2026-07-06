@@ -12,7 +12,10 @@ import normalize
 import search_client
 import step1_apis
 import step2_locate
+from logger import get_module_logger
 from scrapers import get_scraper
+
+logger = get_module_logger("api")
 
 
 def _normalize_digikey(mpn: str, brand: str, raw: dict) -> dict:
@@ -94,7 +97,9 @@ def _normalize_mouser(mpn: str, brand: str, raw: dict) -> dict:
 
 def _try_digikey(mpn: str) -> dict | None:
     if not (config.DIGIKEY_CLIENT_ID and config.DIGIKEY_CLIENT_SECRET and config.DIGIKEY_ACCOUNT_ID):
+        logger.info("DigiKey: skipped (no credentials configured)")
         return None
+    logger.info(f"DigiKey: querying for '{mpn}'")
     try:
         rl = step1_apis.RateLimiter(config.DIGIKEY_REQUESTS_PER_SECOND)
         client = step1_apis.DigiKeyClient(
@@ -102,22 +107,30 @@ def _try_digikey(mpn: str) -> dict | None:
         )
         product = client.get_product_details(mpn)
         if product:
+            logger.info(f"DigiKey: found product for '{mpn}'")
             return step1_apis._extract_digikey(product)
-    except Exception:
+        logger.info(f"DigiKey: no product found for '{mpn}'")
+    except Exception as exc:
+        logger.warning(f"DigiKey: query failed for '{mpn}': {exc}")
         return None
     return None
 
 
 def _try_mouser(mpn: str) -> dict | None:
     if not config.MOUSER_API_KEY:
+        logger.info("Mouser: skipped (no API key configured)")
         return None
+    logger.info(f"Mouser: querying for '{mpn}'")
     try:
         rl = step1_apis.RateLimiter(config.MOUSER_REQUESTS_PER_SECOND)
         client = step1_apis.MouserClient(config.MOUSER_API_KEY, rl)
         product = client.get_product(mpn)
         if product:
+            logger.info(f"Mouser: found product for '{mpn}'")
             return step1_apis._extract_mouser(product)
-    except Exception:
+        logger.info(f"Mouser: no product found for '{mpn}'")
+    except Exception as exc:
+        logger.warning(f"Mouser: query failed for '{mpn}': {exc}")
         return None
     return None
 
@@ -128,22 +141,31 @@ def lookup_part(part_raw: str, brand: str | None = None, stock_qty=None) -> dict
       {"stage": "api", "source": "digikey"|"mouser", "data": {...}}
       {"stage": "enriched", "source": domain, "data": {...}, "chosen_url": ...}
       {"stage": "located_only", "chosen_url": ..., "error": ...}
-      {"stage": "unlocated", "reason": ...}
+      {"stage": "unlocated", "reason": ..., "ai_reason": ..., "candidate_titles": [...]}
     """
     info = normalize.parse_part(part_raw)
     mpn = info["mpn"]
     full_material = info["full_material"]
     part_brand = brand or info["brand"]
+    logger.info(f"Step 0 — normalize: mpn='{mpn}', brand='{part_brand}', full_material='{full_material}'")
 
     # Step 1 — DigiKey / Mouser APIs.
     if mpn:
+        logger.info("Step 1 — API lookup: trying DigiKey")
         dk_data = _try_digikey(mpn)
         if dk_data:
+            logger.info(f"Step 1 — API lookup: resolved via DigiKey for '{mpn}'")
             return {"stage": "api", "source": "digikey", "data": _normalize_digikey(mpn, part_brand, dk_data)}
 
+        logger.info("Step 1 — API lookup: trying Mouser")
         ms_data = _try_mouser(mpn)
         if ms_data:
+            logger.info(f"Step 1 — API lookup: resolved via Mouser for '{mpn}'")
             return {"stage": "api", "source": "mouser", "data": _normalize_mouser(mpn, part_brand, ms_data)}
+
+        logger.info("Step 1 — API lookup: no match on DigiKey or Mouser, falling back to web search")
+    else:
+        logger.info("Step 1 — API lookup: skipped (no MPN parsed)")
 
     # Step 2 — locate via Exa search.
     row = {
@@ -152,23 +174,35 @@ def lookup_part(part_raw: str, brand: str | None = None, stock_qty=None) -> dict
         "brand": part_brand,
         "stock_qty": stock_qty,
     }
+    logger.info(f"Step 2 — locate: searching the web for '{full_material}'")
     try:
         kind, result = step2_locate.locate_one(row, use_ai=True)
     except search_client.SearchQuotaExceeded as exc:
+        logger.warning(f"Step 2 — locate: search quota exceeded: {exc}")
         return {"stage": "unlocated", "reason": f"search_quota_exceeded: {exc}"}
     except Exception as exc:
+        logger.warning(f"Step 2 — locate: unexpected error: {exc}", exc_info=True)
         return {"stage": "unlocated", "reason": f"exception: {exc}"}
 
     if kind == "unlocated":
-        return {"stage": "unlocated", "reason": result.get("reason", "unknown")}
+        reason = result.get("reason", "unknown")
+        logger.warning(f"Step 2 — locate: unlocated (reason: {reason})")
+        response = {"stage": "unlocated", "reason": reason}
+        if "ai_reason" in result:
+            response["ai_reason"] = result["ai_reason"]
+        if "candidate_titles" in result:
+            response["candidate_titles"] = result["candidate_titles"]
+        return response
 
     chosen_url = result["chosen_url"]
     domain = result["domain"]
     page_text = result.get("page_text")
+    logger.info(f"Step 2 — locate: chose {chosen_url} (domain: {domain})")
 
     # Step 3 — enrich via the domain's scraper (bespoke or Exa+Gemini fallback).
     # page_text is carried over from step 2, so this makes no second Exa call.
     scraper = get_scraper(domain)
+    logger.info(f"Step 3 — enrich: scraping {chosen_url} with {type(scraper).__name__}")
     try:
         data = scraper.fetch_product(
             chosen_url,
@@ -177,6 +211,8 @@ def lookup_part(part_raw: str, brand: str | None = None, stock_qty=None) -> dict
             brand=part_brand if part_brand != "UNKNOWN" else None,
             full_material=full_material,
         )
+        logger.info(f"Step 3 — enrich: succeeded for {chosen_url}")
         return {"stage": "enriched", "source": domain, "data": data, "chosen_url": chosen_url}
     except Exception as exc:
+        logger.warning(f"Step 3 — enrich: failed for {chosen_url}: {exc}")
         return {"stage": "located_only", "chosen_url": chosen_url, "error": str(exc)}

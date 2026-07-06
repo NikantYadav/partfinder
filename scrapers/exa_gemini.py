@@ -7,8 +7,11 @@ import json
 import config
 import exa_client
 import gemini_client
+from logger import get_module_logger
 from scrapers.base import ProductScraper
 from search_client import extract_domain
+
+logger = get_module_logger("scraper.exa_gemini")
 
 _SYSTEM_PROMPT = (
     "You extract structured data about ONE specific electronic component from a "
@@ -104,6 +107,7 @@ def _extract_json(
             return json.loads(cleaned)
         except json.JSONDecodeError as exc:
             last_exc = exc
+            logger.warning(f"Extraction: Gemini reply not valid JSON, retrying: {exc}")
             continue
     raise RuntimeError(f"Gemini extraction returned unparseable JSON: {last_exc}")
 
@@ -131,6 +135,7 @@ class ExaGeminiScraper(ProductScraper):
         text_source = "step2"
         text = page_text if (isinstance(page_text, str) and page_text.strip()) else None
         if text is None:
+            logger.info(f"Enrich: no carried-over page text, refetching {url}")
             text = exa_client.fetch_text(url, config.EXA_ENRICH_TEXT_MAXCHARS)
             text_source = "refetch"
 
@@ -138,13 +143,16 @@ class ExaGeminiScraper(ProductScraper):
             raise RuntimeError(f"no page text for {url}")
 
         highlight_query = " ".join(p for p in (mpn, brand, full_material) if p) or "product price stock specifications"
+        logger.info(f"Enrich: fetching highlights for {url} (query='{highlight_query}')")
         text_for_llm = exa_client.fetch_highlights(url, query=highlight_query, max_chars=config.EXA_HIGHLIGHTS_MAXCHARS)
         highlights_used = bool(text_for_llm)
         if not text_for_llm:
             # Highlights unavailable (e.g. transient error) — fall back to the
             # blind slice rather than failing the whole enrichment.
+            logger.warning(f"Enrich: highlights unavailable for {url}, falling back to blind text slice")
             text_for_llm = text[: config.EXA_ENRICH_GEMINI_MAXCHARS]
 
+        logger.info(f"Enrich: extracting product data via Gemini for {url}")
         raw = _extract_json(mpn, brand, full_material, text_for_llm)
 
         # Reject a page that does not specifically describe the target part
@@ -154,7 +162,10 @@ class ExaGeminiScraper(ProductScraper):
         # compatibility if the model omits it.
         if raw.get("found") is False:
             target = mpn or full_material or url
+            logger.warning(f"Enrich: page does not specifically describe target part: {target} ({url})")
             raise RuntimeError(f"page does not specifically describe target part: {target} ({url})")
+
+        logger.info(f"Enrich: extraction succeeded for {url}")
 
         result = dict(_CONTRACT_DEFAULTS)
         for key in result:
