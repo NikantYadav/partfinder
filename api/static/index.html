@@ -30,7 +30,6 @@
     font-size: 0.95rem;
   }
   input#part { flex: 2; min-width: 200px; }
-  input#brand { flex: 1; min-width: 120px; }
   button {
     padding: 10px 18px;
     border: none;
@@ -88,7 +87,6 @@
 
 <form id="lookup-form">
   <input id="part" type="text" placeholder="Part number or particulars (e.g. 2N5551)" required />
-  <input id="brand" type="text" placeholder="Brand (optional)" />
   <button type="submit" id="submit-btn">Look up</button>
 </form>
 
@@ -145,6 +143,17 @@ function renderDataFields(data) {
   return html || "<p>No structured fields.</p>";
 }
 
+function renderUsage(usage) {
+  if (!usage || typeof usage !== "object") return "";
+  const tokens = usage.gemini_tokens;
+  const cost = usage.exa_cost_usd;
+  if (tokens === undefined && cost === undefined) return "";
+  const parts = [];
+  if (tokens !== undefined) parts.push(`<span><strong>AI tokens:</strong> ${esc(tokens)}</span>`);
+  if (cost !== undefined) parts.push(`<span><strong>Exa cost:</strong> $${Number(cost).toFixed(4)}</span>`);
+  return `<p style="display:flex;gap:16px;font-size:0.85rem;color:#888;margin-top:10px;">${parts.join("")}</p>`;
+}
+
 function renderResult(json) {
   const stage = json.stage || "unknown";
   let inner = `<span class="stage stage-${esc(stage)}">${esc(stage)}</span>`;
@@ -172,6 +181,7 @@ function renderResult(json) {
     inner += `<p class="err">${esc(json.error)}</p>`;
   }
 
+  inner += renderUsage(json.usage);
   inner += `<details><summary>Raw JSON</summary><pre>${esc(JSON.stringify(json, null, 2))}</pre></details>`;
 
   resultEl.innerHTML = `<div class="card">${inner}</div>`;
@@ -180,7 +190,6 @@ function renderResult(json) {
 form.addEventListener("submit", async (e) => {
   e.preventDefault();
   const part = document.getElementById("part").value.trim();
-  const brand = document.getElementById("brand").value.trim();
   if (!part) return;
 
   submitBtn.disabled = true;
@@ -191,7 +200,7 @@ form.addEventListener("submit", async (e) => {
     const resp = await fetch("/api/lookup", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ part, brand: brand || null }),
+      body: JSON.stringify({ part }),
     });
     const json = await resp.json();
     statusEl.innerHTML = "";

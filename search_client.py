@@ -19,7 +19,7 @@ def extract_domain(url: str) -> str:
     return netloc
 
 
-def search(query: str, num: int = config.EXA_NUM_RESULTS) -> list[dict]:
+def search(query: str, num: int = config.EXA_NUM_RESULTS, usage: dict | None = None) -> list[dict]:
     """Return up to `num` results, each:
         {"title": str, "url": str, "snippet": str, "text": str}
 
@@ -29,9 +29,13 @@ def search(query: str, num: int = config.EXA_NUM_RESULTS) -> list[dict]:
     Cache key = md5("exa|" + query + "|" + str(num)); cache file =
     SEARCH_CACHE_DIR / f"{key}.json" storing the normalized list (including
     the full text, so a cache hit still has it for step 3).
-    On cache hit: read file, return it, NO network call.
+    On cache hit: read file, return it, NO network call (so `usage` is left
+    untouched — a cache hit is free).
     On cache miss: call Exa, normalize, write cache, return.
     Raises SearchQuotaExceeded on 429.
+
+    `usage`: optional mutable dict, accumulates the Exa call's cost into
+    usage["exa_cost_usd"] (in place).
     """
     if not config.EXA_API_KEY:
         raise RuntimeError("EXA_API_KEY is not set. Add it to partfinder/.env")
@@ -42,7 +46,7 @@ def search(query: str, num: int = config.EXA_NUM_RESULTS) -> list[dict]:
     if cache_file.exists():
         return json.loads(cache_file.read_text(encoding="utf-8"))
 
-    raw_results = exa_client.search_with_contents(query, num=num)
+    raw_results = exa_client.search_with_contents(query, num=num, usage=usage)
 
     results = []
     for item in raw_results[:num]:

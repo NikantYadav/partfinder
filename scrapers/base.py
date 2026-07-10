@@ -16,6 +16,7 @@ class ProductScraper(ABC):
         mpn: str | None = None,
         brand: str | None = None,
         full_material: str | None = None,
+        usage: dict | None = None,
     ) -> dict:
         """Fetch & parse one product page. MUST return a dict with EXACTLY
         these keys (use None / [] / {} for missing values):
@@ -33,4 +34,9 @@ class ProductScraper(ABC):
         (b) reject a page that does not specifically describe this part
         (rather than silently substituting a different one). Bespoke scrapers
         that fetch a known single-product URL may ignore them.
+
+        `usage`: optional mutable dict; scrapers that call Exa/Gemini should
+        accumulate cost/tokens into it in place (usage["exa_cost_usd"],
+        usage["gemini_tokens"]). Bespoke scrapers that make no such calls may
+        ignore it.
         """

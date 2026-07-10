@@ -89,14 +89,29 @@ def _post_with_retries(url: str, body: dict) -> dict:
     raise RuntimeError(f"Exa API failed: {last_error}")
 
 
+def _accumulate_cost(data: dict, usage: dict | None) -> None:
+    """Adds this response's costDollars.total (Exa's estimated per-request
+    cost, in USD) into `usage["exa_cost_usd"]`, in place. No-op if `usage`
+    is None or the response has no cost data."""
+    if usage is None:
+        return
+    cost = (data.get("costDollars") or {}).get("total")
+    if cost is not None:
+        usage["exa_cost_usd"] = usage.get("exa_cost_usd", 0.0) + float(cost)
+
+
 def search_with_contents(
     query: str,
     num: int = config.EXA_NUM_RESULTS,
     text_maxchars: int | None = config.EXA_SEARCH_TEXT_MAXCHARS,
+    usage: dict | None = None,
 ) -> list[dict]:
     """Return raw Exa results: [{title, url, text, publishedDate, author}, ...].
     Rate-limited, retried, raises SearchQuotaExceeded on 429. This is the LOW-LEVEL
-    call; search_client.search() wraps it and normalizes to title/url/snippet."""
+    call; search_client.search() wraps it and normalizes to title/url/snippet.
+
+    `usage`: optional mutable dict, accumulates this call's costDollars.total
+    into usage["exa_cost_usd"] (in place)."""
     _require_key()
 
     contents_value = True if text_maxchars is None else {"maxCharacters": text_maxchars}
@@ -107,16 +122,25 @@ def search_with_contents(
         "contents": {"text": contents_value},
     }
     data = _post_with_retries(config.EXA_SEARCH_URL, body)
+    _accumulate_cost(data, usage)
     return data.get("results", []) or []
 
 
-def fetch_text(url: str, text_maxchars: int = config.EXA_ENRICH_TEXT_MAXCHARS) -> str | None:
+def fetch_text(
+    url: str,
+    text_maxchars: int = config.EXA_ENRICH_TEXT_MAXCHARS,
+    usage: dict | None = None,
+) -> str | None:
     """POST /contents for a single URL, return page text or None on error.
-    Checks response 'statuses'[0].status == 'success' before returning text."""
+    Checks response 'statuses'[0].status == 'success' before returning text.
+
+    `usage`: optional mutable dict, accumulates this call's costDollars.total
+    into usage["exa_cost_usd"] (in place)."""
     _require_key()
 
     body = {"urls": [url], "text": {"maxCharacters": text_maxchars}}
     data = _post_with_retries(config.EXA_CONTENTS_URL, body)
+    _accumulate_cost(data, usage)
 
     statuses = data.get("statuses") or []
     if statuses and statuses[0].get("status") != "success":
@@ -132,6 +156,7 @@ def fetch_highlights(
     url: str,
     query: str,
     max_chars: int = config.EXA_HIGHLIGHTS_MAXCHARS,
+    usage: dict | None = None,
 ) -> str | None:
     """POST /contents with highlights for a single URL, return the
     query-relevant excerpt(s) joined into one string, or None on error.
@@ -141,7 +166,10 @@ def fetch_highlights(
     fall in the raw page (e.g. skipping a large nav/category-menu preamble
     that would otherwise consume a blind text[:N] truncation before the real
     product data is ever reached). Checks 'statuses'[0].status == 'success'
-    before returning."""
+    before returning.
+
+    `usage`: optional mutable dict, accumulates this call's costDollars.total
+    into usage["exa_cost_usd"] (in place)."""
     _require_key()
 
     body = {
@@ -149,6 +177,7 @@ def fetch_highlights(
         "highlights": {"query": query, "maxCharacters": max_chars},
     }
     data = _post_with_retries(config.EXA_CONTENTS_URL, body)
+    _accumulate_cost(data, usage)
 
     statuses = data.get("statuses") or []
     if statuses and statuses[0].get("status") != "success":

@@ -68,25 +68,11 @@ def _build_final():
     print(f"\n[run] final.csv written: {len(final_df)} rows → {config.FINAL_CSV}")
 
 
-def _single_part_mode(part_str: str, use_ai: bool):
-    """Locate and enrich a single part in memory. Does not write to any CSV."""
-    print(f"\n[run] Single-part mode: '{part_str}'\n")
-
-    info = parse_part(part_str)
-    print(f"  MPN   : {info['mpn']}")
-    print(f"  Brand : {info['brand']}")
-    print(f"  Type  : {info['part_type']}\n")
-
-    if info["mpn"] is None:
-        print("[run] No searchable MPN — skipping API and search steps.")
-        return
-
-    mpn = info["mpn"]
-    brand = info["brand"]
-
-    # ── Step 1: try APIs in-memory ────────────────────────────────────────────
+def _try_digikey_mouser(mpn: str) -> bool:
+    """Tries DigiKey then Mouser for `mpn`, printing the result. Returns True
+    if a match was found (caller should stop), False otherwise."""
     if config.DIGIKEY_CLIENT_ID and config.DIGIKEY_CLIENT_SECRET and config.DIGIKEY_ACCOUNT_ID:
-        from step1_apis import DigiKeyClient, RateLimiter, DailyQuotaExceeded, _extract_digikey
+        from step1_apis import DigiKeyClient, RateLimiter, _extract_digikey
         dk_rl = RateLimiter(config.DIGIKEY_REQUESTS_PER_SECOND)
         dk = DigiKeyClient(
             config.DIGIKEY_CLIENT_ID, config.DIGIKEY_CLIENT_SECRET,
@@ -95,9 +81,9 @@ def _single_part_mode(part_str: str, use_ai: bool):
         try:
             product = dk.get_product_details(mpn)
             if product:
-                print("[run] Found on DigiKey:")
+                print(f"[run] Found on DigiKey ('{mpn}'):")
                 print(json.dumps(_extract_digikey(product), indent=2, default=str))
-                return
+                return True
         except Exception as exc:
             print(f"[run] DigiKey lookup failed: {exc}")
 
@@ -108,25 +94,49 @@ def _single_part_mode(part_str: str, use_ai: bool):
         try:
             product = ms.get_product(mpn)
             if product:
-                print("[run] Found on Mouser:")
+                print(f"[run] Found on Mouser ('{mpn}'):")
                 print(json.dumps(_extract_mouser(product), indent=2, default=str))
-                return
+                return True
         except Exception as exc:
             print(f"[run] Mouser lookup failed: {exc}")
 
-    # ── Step 2: open-web search ───────────────────────────────────────────────
-    if not config.BRIGHTDATA_API_KEY:
-        print("[run] Not found on APIs. Set BRIGHTDATA_API_KEY to enable web search.")
+    return False
+
+
+def _single_part_mode(part_str: str, use_ai: bool):
+    """Locate and enrich a single part in memory. Does not write to any CSV.
+    Shares the same locate_one() logic as the batch pipeline and the API
+    (Exa search + Gemini pick), including the AI-inferred-MPN retry."""
+    print(f"\n[run] Single-part mode: '{part_str}'\n")
+
+    info = parse_part(part_str)
+    print(f"  Search term : {info['mpn']}")
+    print(f"  Brand       : {info['brand']}\n")
+
+    if info["mpn"] is None:
+        print("[run] Empty part string — skipping API and search steps.")
         return
 
-    from search_client import search, extract_domain, SearchQuotaExceeded
-    from step2_locate import _score_result, _ai_tiebreak, ACCEPT_THRESHOLD, CLEAR_MARGIN
+    mpn = info["mpn"]
+    brand = info["brand"]
+    usage = {"gemini_tokens": 0, "exa_cost_usd": 0.0}
 
-    query = f"{mpn} {brand}" if brand != "UNKNOWN" else mpn
-    print(f"[run] Not found on APIs. Searching: '{query}'")
+    # ── Step 1: try APIs in-memory ────────────────────────────────────────────
+    if _try_digikey_mouser(mpn):
+        return
 
+    # ── Step 2: open-web search (Exa + Gemini pick) ──────────────────────────
+    if not config.EXA_API_KEY:
+        print("[run] Not found on APIs. Set EXA_API_KEY to enable web search.")
+        return
+
+    from step2_locate import locate_one
+    from search_client import SearchQuotaExceeded
+
+    print(f"[run] Not found on APIs. Searching the web for: '{mpn}'")
+    row = {"full_material": info["full_material"], "mpn": mpn, "brand": brand, "stock_qty": None}
     try:
-        results = search(query, num=10)
+        kind, result = locate_one(row, use_ai=use_ai, usage=usage)
     except SearchQuotaExceeded as exc:
         print(f"[run] Search quota exceeded: {exc}")
         return
@@ -134,56 +144,47 @@ def _single_part_mode(part_str: str, use_ai: bool):
         print(f"[run] Search error: {exc}")
         return
 
-    if not results:
-        print("[run] No search results found.")
+    if kind == "unlocated":
+        print(f"[run] Could not locate a confident match. Reason: {result.get('reason')}")
+        if result.get("ai_reason"):
+            print(f"  AI reason: {result['ai_reason']}")
+
+        # Not found on DigiKey, Mouser, or the open web. If Gemini inferred a
+        # cleaner MPN than the raw pass-through string, retry the APIs with it.
+        ai_mpn = result.get("ai_mpn")
+        if ai_mpn and ai_mpn != mpn:
+            print(f"\n[run] Retrying DigiKey/Mouser with AI-inferred MPN: '{ai_mpn}'")
+            if _try_digikey_mouser(ai_mpn):
+                print(f"\n[run] AI tokens: {usage['gemini_tokens']}  Exa cost: ${usage['exa_cost_usd']:.4f}")
+                return
+            print(f"[run] No match on DigiKey or Mouser for '{ai_mpn}' either.")
+        print(f"\n[run] AI tokens: {usage['gemini_tokens']}  Exa cost: ${usage['exa_cost_usd']:.4f}")
         return
 
-    scored = sorted([_score_result(r, mpn) for r in results], key=lambda x: -x.score)
-    top = scored[0]
-    second = scored[1] if len(scored) > 1 else None
-
-    chosen = None
-    method = None
-
-    clear_winner = second is None or (top.score - second.score) >= CLEAR_MARGIN
-    if top.score >= ACCEPT_THRESHOLD and clear_winner:
-        chosen = top
-        method = "deterministic"
-    else:
-        ai_threshold = ACCEPT_THRESHOLD - 2
-        candidates = [s for s in scored if s.score >= ai_threshold]
-        if len(candidates) >= 2 and use_ai and config.USE_AI_FALLBACK:
-            ai_choice = _ai_tiebreak(candidates[:5], mpn, brand, use_ai)
-            if ai_choice:
-                chosen = ai_choice
-                method = "ai"
-
-    if chosen is None:
-        print("[run] Could not locate a confident match. Top candidates:")
-        for s in scored[:3]:
-            print(f"  score={s.score:3d}  {s.url}")
-        return
-
-    domain = extract_domain(chosen.url)
-    print(f"\n[run] Located via {method}: {chosen.url}")
-    print(f"  Domain: {domain}  Score: {chosen.score}")
+    chosen_url = result["chosen_url"]
+    domain = result["domain"]
+    print(f"\n[run] Located via {result.get('method', 'ai')}: {chosen_url}")
+    print(f"  Domain: {domain}")
 
     # ── Step 3: scrape if scraper exists ─────────────────────────────────────
     from scrapers import get_scraper
     scraper = get_scraper(domain)
 
-    if scraper is None:
-        print(f"\n[run] No scraper for '{domain}' yet.")
-        print(f"  Write scrapers/{domain.replace('.','_')}.py and register it in scrapers/__init__.py")
-        print(f"  Product URL: {chosen.url}")
-        return
-
     try:
-        data = scraper.fetch_product(chosen.url)
+        data = scraper.fetch_product(
+            chosen_url,
+            page_text=result.get("page_text"),
+            mpn=mpn,
+            brand=brand if brand != "UNKNOWN" else None,
+            full_material=info["full_material"],
+            usage=usage,
+        )
         print(f"\n[run] Enriched from {domain}:")
         print(json.dumps(data, indent=2, default=str))
     except Exception as exc:
-        print(f"[run] Scraper error for {chosen.url}: {exc}")
+        print(f"[run] Scraper error for {chosen_url}: {exc}")
+    finally:
+        print(f"\n[run] AI tokens: {usage['gemini_tokens']}  Exa cost: ${usage['exa_cost_usd']:.4f}")
 
 
 def main():

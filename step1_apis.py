@@ -359,8 +359,8 @@ def _process_row(
     }
 
     if info["mpn"] is None:
-        print(f"[{_ts()}][{seq}/{total}] No MPN: {info['full_material']}")
-        return "not_found", {**base, "reason": "no_searchable_mpn"}
+        print(f"[{_ts()}][{seq}/{total}] Empty part string, skipping")
+        return "not_found", {**base, "reason": "empty_part_string"}
 
     mpn = info["mpn"]
     print(f"[{_ts()}][{seq}/{total}] Searching: {mpn}")

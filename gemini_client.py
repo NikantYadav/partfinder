@@ -22,6 +22,7 @@ def generate(
     max_tokens: int = 256,
     thinking: bool = True,
     response_schema: dict | None = None,
+    usage: dict | None = None,
 ) -> str:
     """Single-turn generation. Rotates keys on 429/503/quota. Returns text.
     Raises RuntimeError if no keys configured (caller must check available() first).
@@ -34,7 +35,12 @@ def generate(
 
     `response_schema`: pass a JSON schema dict to force Gemini's native JSON
     mode (response_mime_type=application/json validated against the schema).
-    Returns the raw JSON text; caller is responsible for json.loads()."""
+    Returns the raw JSON text; caller is responsible for json.loads().
+
+    `usage`: optional mutable dict to accumulate token usage into (in place),
+    keyed "gemini_tokens" (total_token_count summed across calls). Pass the
+    same dict across multiple generate() calls to accumulate a running total
+    for one request. No-op if the SDK response has no usage_metadata."""
     global _idx
 
     if not _clients:
@@ -64,6 +70,9 @@ def generate(
                 contents=prompt,
                 config=gtypes.GenerateContentConfig(**gen_config_kwargs),
             )
+            if usage is not None and resp.usage_metadata is not None:
+                tokens = resp.usage_metadata.total_token_count or 0
+                usage["gemini_tokens"] = usage.get("gemini_tokens", 0) + tokens
             return resp.text.strip()
         except Exception as e:
             last_exc = e

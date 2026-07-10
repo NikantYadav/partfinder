@@ -142,7 +142,15 @@ def lookup_part(part_raw: str, brand: str | None = None, stock_qty=None) -> dict
       {"stage": "enriched", "source": domain, "data": {...}, "chosen_url": ...}
       {"stage": "located_only", "chosen_url": ..., "error": ...}
       {"stage": "unlocated", "reason": ..., "ai_reason": ..., "candidate_titles": [...]}
+    Every response also carries "usage": {"gemini_tokens": int, "exa_cost_usd": float},
+    accumulated across whichever steps actually ran an Exa/Gemini call (DigiKey/
+    Mouser cost nothing on our side, so a pure Step-1 hit reports zeros).
     """
+    # Accumulates in place across every Exa/Gemini call made while resolving
+    # this one part, so the caller gets one running total regardless of how
+    # many steps/retries were needed.
+    usage = {"gemini_tokens": 0, "exa_cost_usd": 0.0}
+
     info = normalize.parse_part(part_raw)
     mpn = info["mpn"]
     full_material = info["full_material"]
@@ -155,17 +163,17 @@ def lookup_part(part_raw: str, brand: str | None = None, stock_qty=None) -> dict
         dk_data = _try_digikey(mpn)
         if dk_data:
             logger.info(f"Step 1 — API lookup: resolved via DigiKey for '{mpn}'")
-            return {"stage": "api", "source": "digikey", "data": _normalize_digikey(mpn, part_brand, dk_data)}
+            return {"stage": "api", "source": "digikey", "data": _normalize_digikey(mpn, part_brand, dk_data), "usage": usage}
 
         logger.info("Step 1 — API lookup: trying Mouser")
         ms_data = _try_mouser(mpn)
         if ms_data:
             logger.info(f"Step 1 — API lookup: resolved via Mouser for '{mpn}'")
-            return {"stage": "api", "source": "mouser", "data": _normalize_mouser(mpn, part_brand, ms_data)}
+            return {"stage": "api", "source": "mouser", "data": _normalize_mouser(mpn, part_brand, ms_data), "usage": usage}
 
         logger.info("Step 1 — API lookup: no match on DigiKey or Mouser, falling back to web search")
     else:
-        logger.info("Step 1 — API lookup: skipped (no MPN parsed)")
+        logger.info("Step 1 — API lookup: skipped (empty part string)")
 
     # Step 2 — locate via Exa search.
     row = {
@@ -176,22 +184,42 @@ def lookup_part(part_raw: str, brand: str | None = None, stock_qty=None) -> dict
     }
     logger.info(f"Step 2 — locate: searching the web for '{full_material}'")
     try:
-        kind, result = step2_locate.locate_one(row, use_ai=True)
+        kind, result = step2_locate.locate_one(row, use_ai=True, usage=usage)
     except search_client.SearchQuotaExceeded as exc:
         logger.warning(f"Step 2 — locate: search quota exceeded: {exc}")
-        return {"stage": "unlocated", "reason": f"search_quota_exceeded: {exc}"}
+        return {"stage": "unlocated", "reason": f"search_quota_exceeded: {exc}", "usage": usage}
     except Exception as exc:
         logger.warning(f"Step 2 — locate: unexpected error: {exc}", exc_info=True)
-        return {"stage": "unlocated", "reason": f"exception: {exc}"}
+        return {"stage": "unlocated", "reason": f"exception: {exc}", "usage": usage}
 
     if kind == "unlocated":
         reason = result.get("reason", "unknown")
         logger.warning(f"Step 2 — locate: unlocated (reason: {reason})")
-        response = {"stage": "unlocated", "reason": reason}
+        response = {"stage": "unlocated", "reason": reason, "usage": usage}
         if "ai_reason" in result:
             response["ai_reason"] = result["ai_reason"]
         if "candidate_titles" in result:
             response["candidate_titles"] = result["candidate_titles"]
+
+        # Not found on DigiKey, Mouser, or the open web. If Gemini's Exa-stage
+        # call inferred a cleaner MPN than the raw pass-through string we
+        # originally searched on, give DigiKey/Mouser one more shot with it.
+        ai_mpn = result.get("ai_mpn")
+        if ai_mpn and ai_mpn != mpn:
+            logger.info(f"Step 1 retry — API lookup: retrying with AI-inferred MPN '{ai_mpn}'")
+            dk_data = _try_digikey(ai_mpn)
+            if dk_data:
+                logger.info(f"Step 1 retry — API lookup: resolved via DigiKey for '{ai_mpn}'")
+                return {"stage": "api", "source": "digikey", "data": _normalize_digikey(ai_mpn, part_brand, dk_data), "usage": usage}
+
+            ms_data = _try_mouser(ai_mpn)
+            if ms_data:
+                logger.info(f"Step 1 retry — API lookup: resolved via Mouser for '{ai_mpn}'")
+                return {"stage": "api", "source": "mouser", "data": _normalize_mouser(ai_mpn, part_brand, ms_data), "usage": usage}
+
+            logger.info(f"Step 1 retry — API lookup: no match on DigiKey or Mouser for '{ai_mpn}'")
+            response["ai_mpn"] = ai_mpn
+
         return response
 
     chosen_url = result["chosen_url"]
@@ -210,9 +238,10 @@ def lookup_part(part_raw: str, brand: str | None = None, stock_qty=None) -> dict
             mpn=mpn,
             brand=part_brand if part_brand != "UNKNOWN" else None,
             full_material=full_material,
+            usage=usage,
         )
         logger.info(f"Step 3 — enrich: succeeded for {chosen_url}")
-        return {"stage": "enriched", "source": domain, "data": data, "chosen_url": chosen_url}
+        return {"stage": "enriched", "source": domain, "data": data, "chosen_url": chosen_url, "usage": usage}
     except Exception as exc:
         logger.warning(f"Step 3 — enrich: failed for {chosen_url}: {exc}")
-        return {"stage": "located_only", "chosen_url": chosen_url, "error": str(exc)}
+        return {"stage": "located_only", "chosen_url": chosen_url, "error": str(exc), "usage": usage}

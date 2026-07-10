@@ -88,6 +88,7 @@ def _extract_json(
     brand: str | None,
     full_material: str | None,
     page_text: str,
+    usage: dict | None = None,
 ) -> dict:
     user_prompt = _USER_TEMPLATE.format(
         mpn=mpn or "unknown",
@@ -101,7 +102,9 @@ def _extract_json(
         # thinking=False so the full JSON completes within budget (Gemini 2.5
         # otherwise spends the token budget on hidden reasoning and truncates
         # the visible output -> unparseable JSON).
-        reply = gemini_client.generate(user_prompt, system=_SYSTEM_PROMPT, max_tokens=2048, thinking=False)
+        reply = gemini_client.generate(
+            user_prompt, system=_SYSTEM_PROMPT, max_tokens=2048, thinking=False, usage=usage
+        )
         cleaned = _strip_code_fence(reply)
         try:
             return json.loads(cleaned)
@@ -123,6 +126,7 @@ class ExaGeminiScraper(ProductScraper):
         mpn: str | None = None,
         brand: str | None = None,
         full_material: str | None = None,
+        usage: dict | None = None,
     ) -> dict:
         # Full page text (from step 2's carry-over, or a refetch) still backs
         # `raw_data.text_len`/`text_source`, but is no longer what we hand to
@@ -136,7 +140,7 @@ class ExaGeminiScraper(ProductScraper):
         text = page_text if (isinstance(page_text, str) and page_text.strip()) else None
         if text is None:
             logger.info(f"Enrich: no carried-over page text, refetching {url}")
-            text = exa_client.fetch_text(url, config.EXA_ENRICH_TEXT_MAXCHARS)
+            text = exa_client.fetch_text(url, config.EXA_ENRICH_TEXT_MAXCHARS, usage=usage)
             text_source = "refetch"
 
         if not text:
@@ -144,7 +148,9 @@ class ExaGeminiScraper(ProductScraper):
 
         highlight_query = " ".join(p for p in (mpn, brand, full_material) if p) or "product price stock specifications"
         logger.info(f"Enrich: fetching highlights for {url} (query='{highlight_query}')")
-        text_for_llm = exa_client.fetch_highlights(url, query=highlight_query, max_chars=config.EXA_HIGHLIGHTS_MAXCHARS)
+        text_for_llm = exa_client.fetch_highlights(
+            url, query=highlight_query, max_chars=config.EXA_HIGHLIGHTS_MAXCHARS, usage=usage
+        )
         highlights_used = bool(text_for_llm)
         if not text_for_llm:
             # Highlights unavailable (e.g. transient error) — fall back to the
@@ -153,7 +159,7 @@ class ExaGeminiScraper(ProductScraper):
             text_for_llm = text[: config.EXA_ENRICH_GEMINI_MAXCHARS]
 
         logger.info(f"Enrich: extracting product data via Gemini for {url}")
-        raw = _extract_json(mpn, brand, full_material, text_for_llm)
+        raw = _extract_json(mpn, brand, full_material, text_for_llm, usage=usage)
 
         # Reject a page that does not specifically describe the target part
         # (e.g. a category/listing page). Raising turns this into a retryable /

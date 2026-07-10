@@ -56,18 +56,27 @@ def _ai_pick_best(
     brand: str,
     full_material: str,
     use_ai: bool,
-) -> tuple[dict | None, str | None]:
+    usage: dict | None = None,
+) -> tuple[dict | None, str | None, str | None]:
     """Ask Gemini to pick the single best result to buy this part from, out of
-    the raw Exa search results (title/url/snippet).
+    the raw Exa search results (title/url/snippet). Also asks Gemini to infer
+    the manufacturer part number from the raw part string, so a later
+    DigiKey/Mouser retry has a clean MPN to search on even when
+    normalize.py's naive pass-through wasn't one.
 
-    Returns (chosen_result_or_None, ai_reason_or_None). chosen is None if AI is
-    unavailable/fails/rejects all candidates — the caller treats that as
-    unlocated. ai_reason carries Gemini's stated reasoning (for either a pick
-    or a rejection) so the caller/API/frontend can surface it; it's None only
-    when the AI call itself failed before producing a reason."""
+    Returns (chosen_result_or_None, ai_reason_or_None, ai_mpn_or_None). chosen
+    is None if AI is unavailable/fails/rejects all candidates — the caller
+    treats that as unlocated. ai_reason carries Gemini's stated reasoning (for
+    either a pick or a rejection) so the caller/API/frontend can surface it;
+    it's None only when the AI call itself failed before producing a reason.
+    ai_mpn is Gemini's best-guess MPN parsed out of full_material, or None if
+    it couldn't identify one or the call failed.
+
+    `usage`: optional mutable dict, accumulates this call's Gemini token
+    usage into usage["gemini_tokens"] (in place)."""
     if not use_ai or not config.USE_AI_FALLBACK or not gemini_client.available():
         logger.info("AI selection skipped (disabled or Gemini unavailable)")
-        return None, None
+        return None, None, None
 
     logger.info(f"AI selection: asking Gemini to pick best of {len(results)} candidates")
     lines = []
@@ -88,7 +97,11 @@ def _ai_pick_best(
         "distributor, reseller, or datasheet aggregator it is — a listing "
         "without visible price/stock is still an acceptable pick if it is "
         "otherwise the best (or only) match. Do not reject a page just "
-        "because it lacks price or stock info."
+        "because it lacks price or stock info. "
+        "Also extract the manufacturer part number (MPN) for the TARGET part "
+        "from its raw description — strip vendor/category labels, lot/date "
+        "codes, and packaging suffixes that aren't part of the base part "
+        "number. Do this regardless of whether you find a matching page."
     )
     user_prompt = (
         f"TARGET part number: {mpn or 'unknown'}\n"
@@ -96,7 +109,8 @@ def _ai_pick_best(
         f"TARGET full description: {full_material}\n"
         f"Candidate pages:\n"
         + "\n".join(lines)
-        + "\nWhich numbered candidate is the best page to buy this exact part from?"
+        + "\nWhich numbered candidate is the best page to buy this exact part from? "
+        "Also give your best-guess manufacturer part number for the TARGET part."
     )
 
     response_schema = {
@@ -110,8 +124,12 @@ def _ai_pick_best(
                 "type": "string",
                 "description": "Brief (<15 words) explanation of the choice, or of why every candidate was rejected.",
             },
+            "mpn": {
+                "type": "string",
+                "description": "Best-guess manufacturer part number extracted from the TARGET full description, or empty string if none can be identified.",
+            },
         },
-        "required": ["choice", "reason"],
+        "required": ["choice", "reason", "mpn"],
     }
 
     try:
@@ -125,13 +143,18 @@ def _ai_pick_best(
             max_tokens=200,
             thinking=False,
             response_schema=response_schema,
+            usage=usage,
         )
         parsed = json.loads(reply)
         choice = int(parsed["choice"])
         reason = str(parsed.get("reason") or "(no reason given)")
+        ai_mpn = str(parsed.get("mpn") or "").strip() or None
     except Exception as exc:
         logger.warning(f"AI selection: Gemini call/parse failed: {exc}")
-        return None, None
+        return None, None, None
+
+    if ai_mpn:
+        logger.info(f"AI selection: Gemini's inferred MPN: '{ai_mpn}'")
 
     if choice == 0:
         titles = [f"{i}. {r.get('title', '')}" for i, r in enumerate(results, 1)]
@@ -139,7 +162,7 @@ def _ai_pick_best(
             f"AI selection: Gemini rejected all candidates (NONE). Reason: {reason}\n"
             "Candidates were:\n" + "\n".join(titles)
         )
-        return None, reason
+        return None, reason, ai_mpn
 
     idx = choice - 1
     if 0 <= idx < len(results):
@@ -147,13 +170,13 @@ def _ai_pick_best(
             f"AI selection: Gemini chose candidate {idx + 1} ({results[idx]['url']}). "
             f"Reason: {reason}"
         )
-        return results[idx], reason
+        return results[idx], reason, ai_mpn
 
     logger.warning(f"AI selection: Gemini chose out-of-range index {choice}")
-    return None, reason
+    return None, reason, ai_mpn
 
 
-def locate_one(row: dict, use_ai: bool) -> tuple[str, dict]:
+def locate_one(row: dict, use_ai: bool, usage: dict | None = None) -> tuple[str, dict]:
     """Returns ("located"|"unlocated", result_dict). Pure — no file I/O — so
     it's reusable by both the CLI (over a CSV) and the stateless API pipeline
     (over a single in-memory row).
@@ -162,6 +185,11 @@ def locate_one(row: dict, use_ai: bool) -> tuple[str, dict]:
     query variants — those depend on normalize.py's MPN extraction, which can
     fold in series prefixes, e.g. "EV20D420K" instead of the base "20D420K").
     Gemini picks the single best result directly from the raw Exa results.
+
+    `usage`: optional mutable dict, accumulates this call's Exa cost
+    (usage["exa_cost_usd"]) and Gemini tokens (usage["gemini_tokens"]) in
+    place, so a caller processing one part across several sub-calls (search +
+    AI pick) can report a single running total.
     """
     full_material = _clean_str(row.get("full_material")) or ""
     mpn = _clean_str(row.get("mpn")) or None
@@ -179,7 +207,7 @@ def locate_one(row: dict, use_ai: bool) -> tuple[str, dict]:
 
     logger.info(f"Search: querying Exa for '{query}' (num={config.EXA_NUM_RESULTS})")
     try:
-        results = search_client.search(query, num=config.EXA_NUM_RESULTS)
+        results = search_client.search(query, num=config.EXA_NUM_RESULTS, usage=usage)
     except SearchQuotaExceeded:
         raise
     except Exception as exc:
@@ -191,7 +219,7 @@ def locate_one(row: dict, use_ai: bool) -> tuple[str, dict]:
         return "unlocated", {**base, "reason": "no_search_results"}
 
     logger.info(f"Search: got {len(results)} candidate(s) for '{query}'")
-    chosen, ai_reason = _ai_pick_best(results, mpn, brand, full_material, use_ai)
+    chosen, ai_reason, ai_mpn = _ai_pick_best(results, mpn, brand, full_material, use_ai, usage=usage)
     if not chosen:
         candidate_titles = [r.get("title", "") for r in results]
         return "unlocated", {
@@ -199,6 +227,7 @@ def locate_one(row: dict, use_ai: bool) -> tuple[str, dict]:
             "reason": "ai_no_match",
             "ai_reason": ai_reason or "(AI call failed)",
             "candidate_titles": candidate_titles,
+            "ai_mpn": ai_mpn,
         }
 
     domain = extract_domain(chosen["url"])
@@ -213,6 +242,7 @@ def locate_one(row: dict, use_ai: bool) -> tuple[str, dict]:
         "method": "ai",
         "query": query,
         "page_text": chosen.get("text", ""),
+        "ai_mpn": ai_mpn,
     }
 
 
